@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
+from typing import List
 from sqlalchemy import create_engine, Column, Integer, String, Float, desc, func
 from sqlalchemy.orm import sessionmaker, declarative_base, Session
 from datetime import datetime
@@ -274,7 +275,7 @@ _MAPA_TIPOS_ROUPARIA = {
     "entrega setores": "Entrega aos Setores",
     "recolhimento sujo": "Recolhimento Sujo",
     "recolhimento interno": "Recolhimento Interno",
-    "estoque": "Estoque",
+    "estoque": "Recebidos Limpo",
 }
 
 _MAPA_TURNOS = {
@@ -381,7 +382,7 @@ class RoupariaCreate(BaseModel):
     data: str = ""
     horario: str = ""
     turno: str = "Matutino"
-    tipo_registro: str = "Estoque"
+    tipo_registro: str = "Recebidos Limpo"
     item_enxoval: str
     setor: str
     qtd_pecas: float = 0.0
@@ -391,6 +392,24 @@ class RoupariaCreate(BaseModel):
     responsavel_terceirizada: str = "LAVARE"
     inconformidade: str = ""
     pontual: int = 1
+
+class RoupariaLoteItem(BaseModel):
+    item_enxoval: str
+    qtd_pecas: float = 0.0
+
+class RoupariaLoteCreate(BaseModel):
+    data: str = ""
+    horario: str = ""
+    turno: str = "Matutino"
+    tipo_registro: str = "Recebidos Limpo"
+    setor: str = "Rouparia"
+    qtd_hamper: float = 0.0
+    peso_kg: float = 0.0
+    responsavel_unidade: str = ""
+    responsavel_terceirizada: str = "LAVARE"
+    inconformidade: str = ""
+    pontual: int = 1
+    itens: List[RoupariaLoteItem]
 
 class ConfigItemCreate(BaseModel):
     tipo: str # categoria_manutencao, item_manutencao, item_enxoval, setor
@@ -430,7 +449,7 @@ class RoupariaUpdate(BaseModel):
     data: str
     horario: str = ""
     turno: str = "Matutino"
-    tipo_registro: str = "Estoque"
+    tipo_registro: str = "Recebidos Limpo"
     item_enxoval: str
     setor: str
     qtd_pecas: float = 0.0
@@ -732,6 +751,193 @@ def criar_rouparia(dados: RoupariaCreate, db: Session = Depends(get_db)):
     db.refresh(nova)
     return {"status": "sucesso", "mensagem": f"Movimentação {codigo_gerado} registrada com sucesso!", "id": nova.id, "codigo": codigo_gerado}
 
+@app.post("/api/rouparia/lote")
+def criar_rouparia_lote(dados: RoupariaLoteCreate, db: Session = Depends(get_db)):
+    itens_validos = [it for it in (dados.itens or []) if (it.qtd_pecas or 0) > 0]
+    if not itens_validos:
+        raise HTTPException(status_code=400, detail="Informe a quantidade de pelo menos um item de enxoval.")
+
+    data_str = normalizar_data(dados.data)
+    mes_ano_str = extrair_mes_ano(dados.data)
+    horario_str = dados.horario if dados.horario else datetime.now().strftime("%H:%M")
+    turno_norm = normalizar_turno(dados.turno)
+    tipo_norm = normalizar_tipo_rouparia(dados.tipo_registro or "Recebidos Limpo")
+    setor_norm = normalizar_setor(dados.setor or "Rouparia")
+
+    total_pecas = sum(float(it.qtd_pecas or 0.0) for it in itens_validos)
+    peso_total = float(dados.peso_kg or 0.0)
+    hamper_total = float(dados.qtd_hamper or 0.0)
+
+    # Distribuir peso proporcionalmente preservando soma exata sem multiplicar o peso
+    pesos_dist = [0.0] * len(itens_validos)
+    if peso_total > 0 and total_pecas > 0:
+        pesos_dist = [round(peso_total * (float(it.qtd_pecas) / total_pecas), 2) for it in itens_validos]
+        diff_peso = round(peso_total - sum(pesos_dist), 2)
+        pesos_dist[0] = round(pesos_dist[0] + diff_peso, 2)
+
+    base_num = db.query(Rouparia).count()
+    codigos_gerados = []
+    for idx, it in enumerate(itens_validos):
+        codigo_gerado = f"R-{base_num + idx + 1}"
+        codigos_gerados.append(codigo_gerado)
+        nova = Rouparia(
+            codigo_id=codigo_gerado,
+            data=data_str,
+            mes_ano=mes_ano_str,
+            horario=horario_str,
+            turno=turno_norm,
+            tipo_registro=tipo_norm,
+            item_enxoval=normalizar_item_enxoval(it.item_enxoval),
+            setor=setor_norm,
+            qtd_pecas=float(it.qtd_pecas),
+            qtd_hamper=hamper_total if idx == 0 else 0.0,
+            peso_kg=pesos_dist[idx],
+            responsavel_unidade=dados.responsavel_unidade,
+            responsavel_terceirizada=dados.responsavel_terceirizada,
+            inconformidade=dados.inconformidade,
+            pontual=dados.pontual
+        )
+        db.add(nova)
+
+    db.commit()
+    total_fmt = int(total_pecas) if total_pecas.is_integer() else round(total_pecas, 1)
+    return {
+        "status": "sucesso",
+        "mensagem": f"{len(itens_validos)} itens de {tipo_norm} registrados ({total_fmt} peças no total)!",
+        "quantidade_itens": len(itens_validos),
+        "total_pecas": total_fmt,
+        "codigos": codigos_gerados
+    }
+
+@app.get("/api/rouparia/estoque")
+def obter_estoque_rouparia(mes_ano: str = Query("Todos"), db: Session = Depends(get_db)):
+    # Meses disponíveis
+    meses_brutos = db.query(Rouparia.mes_ano).distinct().all()
+    meses_validos = {m[0] for m in meses_brutos if m[0] and len(m[0]) == 7 and "/" in m[0]}
+    def parse_mes_br(m_str):
+        try:
+            pts = m_str.split("/")
+            return (int(pts[1]), int(pts[0]))
+        except:
+            return (0, 0)
+    meses_disponiveis = sorted(list(meses_validos), key=parse_mes_br, reverse=True)
+
+    q = db.query(Rouparia)
+    if mes_ano != "Todos":
+        q = q.filter(Rouparia.mes_ano == mes_ano)
+    registros = q.all()
+
+    def parse_data_sort(d_str):
+        try:
+            pts = (d_str or "").split("/")
+            if len(pts) == 3:
+                return (int(pts[2]), int(pts[1]), int(pts[0]))
+        except:
+            pass
+        return (0, 0, 0)
+
+    # Pré-popular com todos os 20 itens oficiais
+    mapa = {}
+    for nome in ITENS_OFICIAIS_ENXOVAL:
+        k = _chave_normalizada(nome)
+        mapa[k] = {
+            "item": nome,
+            "recebidos_limpo": 0.0,
+            "entregues_setores": 0.0,
+            "devolucoes": 0.0,
+            "ultima_data": "",
+            "_ultima_sort": (0, 0, 0),
+            "oficial": True
+        }
+
+    for r in registros:
+        item_norm = normalizar_item_enxoval(r.item_enxoval)
+        if not item_norm or item_norm == "Não informado":
+            continue
+        k = _chave_normalizada(item_norm)
+        if k not in mapa:
+            mapa[k] = {
+                "item": item_norm,
+                "recebidos_limpo": 0.0,
+                "entregues_setores": 0.0,
+                "devolucoes": 0.0,
+                "ultima_data": "",
+                "_ultima_sort": (0, 0, 0),
+                "oficial": False
+            }
+        else:
+            mapa[k]["item"] = _escolher_melhor_rotulo(mapa[k]["item"], item_norm)
+
+        tipo_norm = normalizar_tipo_rouparia(r.tipo_registro)
+        qtd = float(r.qtd_pecas or 0.0)
+        if tipo_norm == "Recebidos Limpo":
+            mapa[k]["recebidos_limpo"] += qtd
+        elif tipo_norm == "Entrega aos Setores":
+            mapa[k]["entregues_setores"] += qtd
+        elif tipo_norm == "Devolução":
+            mapa[k]["devolucoes"] += qtd
+
+        d_sort = parse_data_sort(r.data)
+        if d_sort > mapa[k]["_ultima_sort"]:
+            mapa[k]["_ultima_sort"] = d_sort
+            mapa[k]["ultima_data"] = r.data or ""
+
+    ordem_oficial = {_chave_normalizada(nome): idx for idx, nome in enumerate(ITENS_OFICIAIS_ENXOVAL)}
+    def _num(v):
+        return int(v) if float(v).is_integer() else round(float(v), 1)
+
+    itens_lista = []
+    for k, d in mapa.items():
+        saldo = d["recebidos_limpo"] - d["entregues_setores"] - d["devolucoes"]
+        if saldo >= 10:
+            situacao = "Disponível"
+        elif saldo > 0:
+            situacao = "Estoque Baixo"
+        elif saldo == 0:
+            situacao = "Zerado"
+        else:
+            situacao = "Saldo Negativo"
+
+        itens_lista.append({
+            "item": d["item"],
+            "recebidos_limpo": _num(d["recebidos_limpo"]),
+            "entregues_setores": _num(d["entregues_setores"]),
+            "devolucoes": _num(d["devolucoes"]),
+            "saldo_estoque": _num(saldo),
+            "ultima_movimentacao": d["ultima_data"] or "-",
+            "situacao": situacao,
+            "oficial": d["oficial"],
+            "_ord": (0, ordem_oficial[k]) if k in ordem_oficial else (1, d["item"].lower())
+        })
+
+    itens_lista.sort(key=lambda x: x["_ord"])
+    for it in itens_lista:
+        del it["_ord"]
+
+    total_recebidos = sum(x["recebidos_limpo"] for x in itens_lista)
+    total_entregues = sum(x["entregues_setores"] for x in itens_lista)
+    total_devolucoes = sum(x["devolucoes"] for x in itens_lista)
+    saldo_liquido = sum(x["saldo_estoque"] for x in itens_lista)
+    total_positivo = sum(max(0, x["saldo_estoque"]) for x in itens_lista)
+    itens_disponiveis = sum(1 for x in itens_lista if x["saldo_estoque"] > 0)
+    itens_alerta = sum(1 for x in itens_lista if x["saldo_estoque"] < 10)
+
+    return {
+        "meses_disponiveis": meses_disponiveis,
+        "mes_selecionado": mes_ano,
+        "resumo": {
+            "total_em_estoque": _num(total_positivo),
+            "saldo_liquido": _num(saldo_liquido),
+            "total_recebidos_limpo": _num(total_recebidos),
+            "total_entregues_setores": _num(total_entregues),
+            "total_devolucoes": _num(total_devolucoes),
+            "itens_disponiveis": itens_disponiveis,
+            "itens_alerta": itens_alerta,
+            "total_itens": len(itens_lista)
+        },
+        "itens": itens_lista
+    }
+
 @app.get("/api/rouparia")
 def listar_rouparia(
     tipo_registro: str = Query(None),
@@ -744,7 +950,13 @@ def listar_rouparia(
 ):
     q = db.query(Rouparia)
     if tipo_registro and tipo_registro != "Todos":
-        q = q.filter(Rouparia.tipo_registro == tipo_registro)
+        tipo_norm_filtro = normalizar_tipo_rouparia(tipo_registro)
+        if tipo_norm_filtro == "Recebidos Limpo":
+            q = q.filter(Rouparia.tipo_registro.in_(["Recebidos Limpo", "Estoque", "Recebido Lavanderia", "Recebido Limpo", "Recebimento Limpo", "Recebimento"]))
+        elif tipo_norm_filtro == "Devolução":
+            q = q.filter(Rouparia.tipo_registro.in_(["Devolução", "Devolução Inconformidade"]))
+        else:
+            q = q.filter(Rouparia.tipo_registro == tipo_registro)
     if item and item != "Todos":
         q = q.filter(Rouparia.item_enxoval == item)
     if setor and setor != "Todos":
@@ -1247,9 +1459,8 @@ def obter_documentos_rouparia(data: str = Query("01/08/2026"), db: Session = Dep
     recebidos_dia = {it: 0 for it in itens_nomes}
     for r in registros_dia:
         tipo = (r.tipo_registro or "").strip().lower()
-        if tipo in ["recebido lavanderia", "recebimento", "recebidos limpo", "recebimento limpo", "recebido limpo"]:
-            it = (r.item_enxoval or "").strip()
-            it_key = next((x for x in itens_nomes if x.lower() == it.lower()), it)
+        if tipo in ["recebido lavanderia", "estoque", "recebimento", "recebidos limpo", "recebimento limpo", "recebido limpo"]:
+            it_key = normalizar_item_enxoval(r.item_enxoval)
             recebidos_dia[it_key] = recebidos_dia.get(it_key, 0) + int(r.qtd_pecas or 0)
 
     # Intercorrências por Setor no dia
@@ -1914,6 +2125,9 @@ def painel_principal():
                     <button onclick="mudarAba('lancamentos')" id="tabBtn-lancamentos" class="tab-btn active px-4 py-3 border-b-2 border-transparent text-slate-600 hover:text-blue-900 transition flex items-center gap-2">
                         <span>✍️</span> Painel de Lançamentos
                     </button>
+                    <button onclick="mudarAba('estoque')" id="tabBtn-estoque" class="tab-btn px-4 py-3 border-b-2 border-transparent text-slate-600 hover:text-blue-900 transition flex items-center gap-2">
+                        <span>🧺</span> Estoque Rouparia
+                    </button>
                     <button onclick="mudarAba('consolidado')" id="tabBtn-consolidado" class="tab-btn px-4 py-3 border-b-2 border-transparent text-slate-600 hover:text-blue-900 transition flex items-center gap-2">
                         <span>📊</span> Consolidado de Indicadores
                     </button>
@@ -2102,19 +2316,58 @@ def painel_principal():
                         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
                             <div>
                                 <label class="block text-xs font-bold text-slate-600 uppercase mb-1">Tipo de Movimentação *</label>
-                                <select id="roupaTipo" class="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:ring-2 focus:ring-blue-500 font-semibold" required>
+                                <select id="roupaTipo" onchange="atualizarModoRouparia()" class="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:ring-2 focus:ring-blue-500 font-semibold" required>
                                     <option value="Recebidos Limpo">Recebidos Limpo</option>
-                                    <option value="Estoque">Estoque</option>
-                                    <option value="Recolhimento Sujo">Recolhimento Sujo</option>
                                     <option value="Entrega aos Setores">Entrega aos Setores</option>
+                                    <option value="Recolhimento Sujo">Recolhimento Sujo</option>
                                     <option value="Devolução">Devolução por Não Conformidade</option>
                                 </select>
                             </div>
-                            <div>
+                            <div id="wrapperRoupaItemUnico">
                                 <label class="block text-xs font-bold text-slate-600 uppercase mb-1">Item Enxoval *</label>
                                 <select id="roupaItem" class="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:ring-2 focus:ring-blue-500" required>
                                     <!-- Dinâmico -->
                                 </select>
+                            </div>
+                            <div id="wrapperRoupaInfoLote" class="hidden flex items-end">
+                                <div class="w-full p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2">
+                                    <div class="text-[11px] font-bold text-emerald-900 flex items-center gap-1.5">
+                                        <span>🧺</span>
+                                        <span>Modo Lote Ativo — Preencha todos os itens abaixo</span>
+                                    </div>
+                                    <span id="badgeSomaLoteRoupa" class="px-2.5 py-0.5 rounded-full bg-emerald-700 text-white text-[11px] font-black whitespace-nowrap">
+                                        0 itens • 0 peças
+                                    </span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- GRADE EM LOTE PARA RECEBIDOS LIMPO (TODOS OS ITENS DE ENXOVAL DE UMA VEZ) -->
+                        <div id="wrapperLoteRecebidosLimpo" class="hidden rounded-2xl border-2 border-emerald-200 bg-emerald-50/30 p-4 space-y-3">
+                            <div class="flex flex-wrap justify-between items-center gap-2 border-b border-emerald-200 pb-2.5">
+                                <div>
+                                    <h3 class="text-xs font-extrabold text-emerald-900 uppercase tracking-wider flex items-center gap-1.5">
+                                        <span>📦</span> Quantidade Recebida por Item de Enxoval
+                                    </h3>
+                                    <p class="text-[11px] text-slate-600">Informe a quantidade de peças recebidas de cada item. Deixe 0 nos itens não recebidos — a soma total é calculada automaticamente.</p>
+                                </div>
+                                <button type="button" onclick="zerarLoteRecebidosLimpo()" class="px-3 py-1.5 bg-white hover:bg-rose-50 text-slate-700 hover:text-rose-700 border border-slate-300 hover:border-rose-300 text-[11px] font-bold rounded-lg transition shadow-2xs">
+                                    🧹 Zerar Quantidades
+                                </button>
+                            </div>
+
+                            <div id="gridItensRecebidosLimpo" class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                <!-- Gerado dinamicamente com os 20 itens oficiais de enxoval -->
+                            </div>
+
+                            <div class="pt-2.5 border-t border-emerald-200 flex flex-wrap justify-between items-center gap-2 bg-white/80 rounded-xl px-3.5 py-2.5 border">
+                                <span class="text-xs font-extrabold text-slate-700 uppercase">Soma Automática de Peças Recebidas:</span>
+                                <div class="flex items-center gap-3">
+                                    <span id="qtdItensPreenchidosLote" class="text-xs font-bold text-slate-500">0 itens preenchidos</span>
+                                    <span class="px-3 py-1 rounded-lg bg-emerald-700 text-white text-sm font-black shadow-xs">
+                                        <span id="totalLoteRoupaRodape">0</span> peças
+                                    </span>
+                                </div>
                             </div>
                         </div>
 
@@ -2126,7 +2379,7 @@ def painel_principal():
                                 </select>
                             </div>
                             <div>
-                                <label class="block text-xs font-bold text-slate-600 uppercase mb-1">Quantidade (Peças / Volume)</label>
+                                <label id="labelRoupaQtdPecas" class="block text-xs font-bold text-slate-600 uppercase mb-1">Quantidade (Peças / Volume)</label>
                                 <input type="number" id="roupaQtdPecas" step="1" value="0" min="0" class="w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:ring-2 focus:ring-blue-500">
                             </div>
                             <div>
@@ -2157,6 +2410,124 @@ def painel_principal():
                             </button>
                         </div>
                     </form>
+                </div>
+            </section>
+
+            <!-- =============================================================== -->
+            <!-- ABA ESTOQUE: CONTROLE DE ESTOQUE DA ROUPARIA                    -->
+            <!-- =============================================================== -->
+            <section id="aba-estoque" class="space-y-6 hidden">
+                <!-- Barra Superior de Filtros e Ações -->
+                <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap justify-between items-center gap-4">
+                    <div class="flex items-center gap-3">
+                        <div class="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center text-lg font-bold">
+                            🧺
+                        </div>
+                        <div>
+                            <h2 class="text-sm font-extrabold text-slate-900">Estoque Atual da Rouparia Hospitalar</h2>
+                            <p class="text-xs text-slate-500">Nível de conhecimento do enxoval disponível na rouparia (Recebidos Limpo − Entregas − Devoluções)</p>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2.5">
+                        <div class="flex items-center gap-1.5 text-xs">
+                            <span class="text-slate-500 font-bold uppercase text-[10px]">Período:</span>
+                            <select id="estoqueFiltroMes" onchange="carregarEstoqueRouparia()" class="text-xs font-bold text-slate-800 bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-emerald-500 cursor-pointer">
+                                <option value="Todos">Saldo Acumulado (Geral)</option>
+                            </select>
+                        </div>
+                        <input type="text" id="estoqueBusca" oninput="filtrarTabelaEstoque()" placeholder="🔍 Buscar item de enxoval..." class="text-xs bg-slate-50 border border-slate-300 rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-emerald-500 w-48">
+                        <button onclick="abrirLancamentoRecebidosLimpo()" class="px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold rounded-xl shadow-xs transition flex items-center gap-1.5">
+                            <span>➕</span> Lançar Recebidos Limpo
+                        </button>
+                        <button onclick="imprimirEstoqueRouparia()" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-xl shadow-xs transition flex items-center gap-1.5">
+                            <span>🖨️</span> Imprimir
+                        </button>
+                    </div>
+                </div>
+
+                <!-- KPIs de Estoque -->
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div class="bg-white p-4 rounded-2xl border border-emerald-200 shadow-xs flex flex-col justify-between">
+                        <div class="flex items-center justify-between">
+                            <span class="text-[11px] font-black uppercase text-emerald-800 tracking-wider">Saldo em Estoque</span>
+                            <span class="w-8 h-8 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center text-sm">🧺</span>
+                        </div>
+                        <div class="mt-2">
+                            <span id="estKpiSaldo" class="text-2xl font-black text-emerald-800">0</span>
+                            <span class="block text-[10px] text-slate-500 font-bold mt-0.5">peças disponíveis na rouparia</span>
+                        </div>
+                    </div>
+
+                    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-col justify-between">
+                        <div class="flex items-center justify-between">
+                            <span class="text-[11px] font-black uppercase text-slate-500 tracking-wider">Recebidos Limpo (+)</span>
+                            <span class="w-8 h-8 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center text-sm">📥</span>
+                        </div>
+                        <div class="mt-2">
+                            <span id="estKpiRecebidos" class="text-2xl font-black text-blue-900">0</span>
+                            <span class="block text-[10px] text-slate-500 font-bold mt-0.5">entradas de enxoval limpo</span>
+                        </div>
+                    </div>
+
+                    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-col justify-between">
+                        <div class="flex items-center justify-between">
+                            <span class="text-[11px] font-black uppercase text-slate-500 tracking-wider">Entregues Setores (−)</span>
+                            <span class="w-8 h-8 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center text-sm">🚚</span>
+                        </div>
+                        <div class="mt-2">
+                            <span id="estKpiEntregues" class="text-2xl font-black text-amber-700">0</span>
+                            <span class="block text-[10px] text-slate-500 font-bold mt-0.5">peças distribuídas nas áreas</span>
+                        </div>
+                    </div>
+
+                    <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-col justify-between">
+                        <div class="flex items-center justify-between">
+                            <span class="text-[11px] font-black uppercase text-slate-500 tracking-wider">Status dos Itens</span>
+                            <span class="w-8 h-8 rounded-xl bg-indigo-50 text-indigo-700 flex items-center justify-center text-sm">📋</span>
+                        </div>
+                        <div class="mt-2">
+                            <span id="estKpiDisponiveis" class="text-2xl font-black text-slate-900">0 / 20</span>
+                            <span id="estKpiAlertasSub" class="block text-[10px] text-slate-500 font-bold mt-0.5">itens com saldo positivo</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Tabela Detalhada de Posição de Estoque -->
+                <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden" id="printableEstoqueRouparia">
+                    <div class="p-4 border-b border-slate-200 bg-slate-50 flex flex-wrap justify-between items-center gap-2">
+                        <div>
+                            <h3 class="text-xs font-extrabold text-slate-800 uppercase tracking-wider">Posição de Estoque por Item de Enxoval</h3>
+                            <p class="text-[11px] text-slate-500">Todos os itens oficiais da rouparia do Pronto Socorro do Anil</p>
+                        </div>
+                        <span id="badgeEstoquePeriodo" class="px-3 py-1 bg-emerald-100 text-emerald-900 rounded-full text-[11px] font-extrabold border border-emerald-200">
+                            Saldo Acumulado (Geral)
+                        </span>
+                    </div>
+
+                    <div class="overflow-x-auto">
+                        <table class="w-full text-xs text-left border-collapse">
+                            <thead class="bg-slate-100 text-slate-600 uppercase text-[10px] font-black border-b border-slate-200">
+                                <tr>
+                                    <th class="p-3 w-10 text-center">#</th>
+                                    <th class="p-3">Item de Enxoval</th>
+                                    <th class="p-3 text-right text-blue-900">Recebidos Limpo (+)</th>
+                                    <th class="p-3 text-right text-amber-800">Entregues Setores (−)</th>
+                                    <th class="p-3 text-right text-rose-700">Devoluções (−)</th>
+                                    <th class="p-3 text-right bg-emerald-50 text-emerald-950">Saldo em Estoque</th>
+                                    <th class="p-3 text-center">Situação</th>
+                                    <th class="p-3 text-center">Última Mov.</th>
+                                </tr>
+                            </thead>
+                            <tbody id="tabelaEstoqueRouparia" class="divide-y divide-slate-100">
+                                <tr>
+                                    <td colspan="8" class="p-6 text-center text-slate-400 font-semibold">Carregando posição de estoque...</td>
+                                </tr>
+                            </tbody>
+                            <tfoot id="tfootEstoqueRouparia" class="bg-slate-50 border-t-2 border-slate-300 font-black text-slate-900">
+                            </tfoot>
+                        </table>
+                    </div>
                 </div>
             </section>
 
@@ -3046,9 +3417,8 @@ def painel_principal():
                             <select id="filtroRoupaTipo" onchange="carregarHistorico()" class="w-full bg-slate-50 border border-slate-200 rounded-lg p-2 text-xs font-semibold focus:ring-2 focus:ring-blue-500 cursor-pointer">
                                 <option value="Todos">Todos os Tipos</option>
                                 <option value="Recebidos Limpo">Recebidos Limpo</option>
-                                <option value="Estoque">Estoque</option>
-                                <option value="Recolhimento Sujo">Recolhimento Sujo</option>
                                 <option value="Entrega aos Setores">Entrega aos Setores</option>
+                                <option value="Recolhimento Sujo">Recolhimento Sujo</option>
                                 <option value="Devolução">Devolução por Não Conformidade</option>
                             </select>
                         </div>
@@ -3583,9 +3953,8 @@ def painel_principal():
                             <label class="block font-bold text-slate-700 uppercase mb-1">Tipo de Movimentação *</label>
                             <select id="editRoupaTipo" class="w-full border border-slate-300 rounded-lg p-2.5 font-bold focus:ring-2 focus:ring-blue-500">
                                 <option value="Recebidos Limpo">Recebidos Limpo</option>
-                                <option value="Estoque">Estoque</option>
-                                <option value="Recolhimento Sujo">Recolhimento Sujo</option>
                                 <option value="Entrega aos Setores">Entrega aos Setores</option>
+                                <option value="Recolhimento Sujo">Recolhimento Sujo</option>
                                 <option value="Devolução">Devolução por Não Conformidade</option>
                             </select>
                         </div>
@@ -3835,10 +4204,11 @@ def painel_principal():
 
             // Alternar Abas Principais
             function mudarAba(abaId) {
-                const abas = ['lancamentos', 'consolidado', 'relatorios', 'historico', 'configuracoes'];
+                const abas = ['lancamentos', 'estoque', 'consolidado', 'relatorios', 'historico', 'configuracoes'];
                 abas.forEach(a => {
                     const el = document.getElementById('aba-' + a);
                     const btn = document.getElementById('tabBtn-' + a);
+                    if (!el || !btn) return;
                     if (a === abaId) {
                         el.classList.remove('hidden');
                         btn.classList.add('active');
@@ -3848,6 +4218,7 @@ def painel_principal():
                     }
                 });
 
+                if (abaId === 'estoque') carregarEstoqueRouparia();
                 if (abaId === 'consolidado') carregarConsolidado();
                 if (abaId === 'relatorios') {
                     if (typeof subAbaRelatorioAtiva !== 'undefined' && subAbaRelatorioAtiva === 'rouparia_graficos') {
@@ -3874,7 +4245,278 @@ def painel_principal():
                 } else {
                     fManut.classList.add('hidden');
                     fRoupa.classList.remove('hidden');
+                    atualizarModoRouparia();
                 }
+            }
+
+            let listaItensEnxovalOficiais = [];
+            let dadosEstoqueCache = [];
+
+            function abrirLancamentoRecebidosLimpo() {
+                mudarAba('lancamentos');
+                const selMod = document.getElementById('seletorModulo');
+                if (selMod) {
+                    selMod.value = 'Rouparia';
+                    alternarModuloLancamento();
+                }
+                const selTipo = document.getElementById('roupaTipo');
+                if (selTipo) {
+                    selTipo.value = 'Recebidos Limpo';
+                    atualizarModoRouparia();
+                }
+            }
+
+            function renderizarGradeRecebidosLimpo() {
+                const grid = document.getElementById('gridItensRecebidosLimpo');
+                if (!grid) return;
+                grid.innerHTML = '';
+                listaItensEnxovalOficiais.forEach((nomeItem, idx) => {
+                    const row = document.createElement('div');
+                    row.id = `cardLoteItem-${idx}`;
+                    row.className = 'flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-xl border border-slate-200 shadow-2xs transition';
+                    row.innerHTML = `
+                        <label for="inputLoteItem-${idx}" class="text-xs font-bold text-slate-700 leading-tight flex-1 cursor-pointer select-none">
+                            <span class="text-[10px] text-slate-400 font-black mr-1">${String(idx + 1).padStart(2, '0')}.</span>${nomeItem}
+                        </label>
+                        <div class="flex items-center gap-1 shrink-0">
+                            <button type="button" onclick="ajustarQtdLoteItem(${idx}, -1)" class="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-black text-sm flex items-center justify-center transition active:scale-95" title="Diminuir">−</button>
+                            <input type="number" id="inputLoteItem-${idx}" data-item="${nomeItem.replace(/"/g, '&quot;')}" data-idx="${idx}" min="0" step="1" value="0" oninput="recalcularSomaLoteRoupa()" onfocus="if(this.value==='0') this.select()" class="input-lote-enxoval w-16 text-center text-xs font-extrabold border border-slate-300 rounded-lg py-1.5 focus:ring-2 focus:ring-emerald-500 bg-white">
+                            <button type="button" onclick="ajustarQtdLoteItem(${idx}, 1)" class="w-7 h-7 rounded-lg bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-black text-sm flex items-center justify-center transition active:scale-95" title="Aumentar">+</button>
+                        </div>
+                    `;
+                    grid.appendChild(row);
+                });
+                recalcularSomaLoteRoupa();
+            }
+
+            function ajustarQtdLoteItem(idx, delta) {
+                const inp = document.getElementById(`inputLoteItem-${idx}`);
+                if (!inp) return;
+                const atual = parseInt(inp.value, 10) || 0;
+                const novo = Math.max(0, atual + delta);
+                inp.value = novo;
+                recalcularSomaLoteRoupa();
+            }
+
+            function zerarLoteRecebidosLimpo() {
+                document.querySelectorAll('.input-lote-enxoval').forEach(inp => {
+                    inp.value = 0;
+                });
+                recalcularSomaLoteRoupa();
+            }
+
+            function recalcularSomaLoteRoupa() {
+                let totalPecas = 0;
+                let itensPreenchidos = 0;
+                document.querySelectorAll('.input-lote-enxoval').forEach(inp => {
+                    const val = Math.max(0, parseFloat(inp.value) || 0);
+                    const idx = inp.getAttribute('data-idx');
+                    const card = document.getElementById(`cardLoteItem-${idx}`);
+                    if (val > 0) {
+                        totalPecas += val;
+                        itensPreenchidos += 1;
+                        if (card) {
+                            card.className = 'flex items-center justify-between gap-2 bg-emerald-50 px-3 py-2 rounded-xl border-2 border-emerald-400 shadow-xs transition';
+                        }
+                    } else {
+                        if (card) {
+                            card.className = 'flex items-center justify-between gap-2 bg-white px-3 py-2 rounded-xl border border-slate-200 shadow-2xs transition';
+                        }
+                    }
+                });
+
+                const tipoAtual = document.getElementById('roupaTipo') ? document.getElementById('roupaTipo').value : '';
+                if (tipoAtual === 'Recebidos Limpo') {
+                    const inpTotal = document.getElementById('roupaQtdPecas');
+                    if (inpTotal) inpTotal.value = totalPecas;
+                }
+                const badge = document.getElementById('badgeSomaLoteRoupa');
+                if (badge) badge.textContent = `${itensPreenchidos} ${itensPreenchidos === 1 ? 'item' : 'itens'} • ${totalPecas.toLocaleString('pt-BR')} peças`;
+                const rodape = document.getElementById('totalLoteRoupaRodape');
+                if (rodape) rodape.textContent = totalPecas.toLocaleString('pt-BR');
+                const qtdItensEl = document.getElementById('qtdItensPreenchidosLote');
+                if (qtdItensEl) qtdItensEl.textContent = `${itensPreenchidos} ${itensPreenchidos === 1 ? 'item preenchido' : 'itens preenchidos'}`;
+            }
+
+            function atualizarModoRouparia() {
+                const selTipo = document.getElementById('roupaTipo');
+                if (!selTipo) return;
+                const ehRecebidosLimpo = selTipo.value === 'Recebidos Limpo';
+
+                const wItemUnico = document.getElementById('wrapperRoupaItemUnico');
+                const wInfoLote = document.getElementById('wrapperRoupaInfoLote');
+                const wLote = document.getElementById('wrapperLoteRecebidosLimpo');
+                const selItem = document.getElementById('roupaItem');
+                const inpQtd = document.getElementById('roupaQtdPecas');
+                const lblQtd = document.getElementById('labelRoupaQtdPecas');
+                const selSetor = document.getElementById('roupaSetor');
+                const btnSalvar = document.getElementById('btnSalvarRouparia');
+
+                if (ehRecebidosLimpo) {
+                    if (wItemUnico) wItemUnico.classList.add('hidden');
+                    if (wInfoLote) wInfoLote.classList.remove('hidden');
+                    if (wLote) wLote.classList.remove('hidden');
+                    if (selItem) selItem.removeAttribute('required');
+                    if (inpQtd) {
+                        inpQtd.readOnly = true;
+                        inpQtd.className = 'w-full text-xs border-2 border-emerald-300 bg-emerald-50 text-emerald-900 font-black rounded-lg p-2.5 focus:outline-none cursor-not-allowed';
+                    }
+                    if (lblQtd) lblQtd.textContent = 'Soma Automática (Total Peças)';
+                    if (selSetor) {
+                        const optRouparia = Array.from(selSetor.options).find(o => o.value.toLowerCase() === 'rouparia');
+                        if (optRouparia) selSetor.value = optRouparia.value;
+                    }
+                    if (btnSalvar) btnSalvar.innerHTML = '<span>💾</span> GRAVAR RECEBIDOS LIMPO (LOTE)';
+                    recalcularSomaLoteRoupa();
+                } else {
+                    if (wItemUnico) wItemUnico.classList.remove('hidden');
+                    if (wInfoLote) wInfoLote.classList.add('hidden');
+                    if (wLote) wLote.classList.add('hidden');
+                    if (selItem) selItem.setAttribute('required', 'required');
+                    if (inpQtd) {
+                        inpQtd.readOnly = false;
+                        inpQtd.className = 'w-full text-xs border border-slate-300 rounded-lg p-2.5 focus:ring-2 focus:ring-blue-500';
+                    }
+                    if (lblQtd) lblQtd.textContent = 'Quantidade (Peças / Volume)';
+                    if (btnSalvar) btnSalvar.innerHTML = '<span>💾</span> GRAVAR REGISTRO';
+                }
+            }
+
+            // Carregar Estoque Atual da Rouparia
+            async function carregarEstoqueRouparia() {
+                const selMes = document.getElementById('estoqueFiltroMes');
+                const mes = selMes ? selMes.value : 'Todos';
+                try {
+                    const res = await fetch(`/api/rouparia/estoque?mes_ano=${encodeURIComponent(mes)}`);
+                    if (!res.ok) throw new Error('Falha ao carregar estoque');
+                    const d = await res.json();
+
+                    if (selMes && d.meses_disponiveis && selMes.options.length <= 1) {
+                        d.meses_disponiveis.forEach(m => {
+                            const opt = document.createElement('option');
+                            opt.value = m;
+                            opt.textContent = `Movimentação de ${m}`;
+                            selMes.appendChild(opt);
+                        });
+                        if (d.mes_selecionado) selMes.value = d.mes_selecionado;
+                    }
+
+                    const r = d.resumo || {};
+                    const elSaldo = document.getElementById('estKpiSaldo');
+                    const elRec = document.getElementById('estKpiRecebidos');
+                    const elEnt = document.getElementById('estKpiEntregues');
+                    const elDisp = document.getElementById('estKpiDisponiveis');
+                    const elAlert = document.getElementById('estKpiAlertasSub');
+                    const elBadge = document.getElementById('badgeEstoquePeriodo');
+
+                    if (elSaldo) elSaldo.textContent = Number(r.saldo_liquido ?? 0).toLocaleString('pt-BR');
+                    if (elRec) elRec.textContent = Number(r.total_recebidos_limpo ?? 0).toLocaleString('pt-BR');
+                    if (elEnt) elEnt.textContent = Number(r.total_entregues_setores ?? 0).toLocaleString('pt-BR');
+                    if (elDisp) elDisp.textContent = `${r.itens_disponiveis || 0} / ${r.total_itens || 20}`;
+                    if (elAlert) elAlert.textContent = `${r.itens_alerta || 0} itens zerados ou abaixo de 10 un`;
+                    if (elBadge) elBadge.textContent = mes === 'Todos' ? 'Saldo Acumulado (Geral)' : `Competência: ${mes}`;
+
+                    dadosEstoqueCache = d.itens || [];
+                    renderizarTabelaEstoque(dadosEstoqueCache);
+                } catch (err) {
+                    console.error('Erro ao carregar estoque:', err);
+                    mostrarToast('Erro ao carregar estoque da rouparia.', 'erro');
+                }
+            }
+
+            function filtrarTabelaEstoque() {
+                const termo = (document.getElementById('estoqueBusca')?.value || '').trim().toLowerCase();
+                if (!termo) {
+                    renderizarTabelaEstoque(dadosEstoqueCache);
+                    return;
+                }
+                const filtrados = dadosEstoqueCache.filter(it => (it.item || '').toLowerCase().includes(termo));
+                renderizarTabelaEstoque(filtrados);
+            }
+
+            function renderizarTabelaEstoque(lista) {
+                const tb = document.getElementById('tabelaEstoqueRouparia');
+                const tf = document.getElementById('tfootEstoqueRouparia');
+                if (!tb) return;
+
+                if (!lista || lista.length === 0) {
+                    tb.innerHTML = '<tr><td colspan="8" class="p-6 text-center text-slate-400 font-semibold">Nenhum item de enxoval encontrado.</td></tr>';
+                    if (tf) tf.innerHTML = '';
+                    return;
+                }
+
+                let sumRec = 0, sumEnt = 0, sumDev = 0, sumSaldo = 0;
+                tb.innerHTML = '';
+
+                lista.forEach((it, idx) => {
+                    sumRec += Number(it.recebidos_limpo || 0);
+                    sumEnt += Number(it.entregues_setores || 0);
+                    sumDev += Number(it.devolucoes || 0);
+                    sumSaldo += Number(it.saldo_estoque || 0);
+
+                    let badgeSituacao = '';
+                    let saldoClass = 'text-emerald-800';
+                    if (it.situacao === 'Disponível') {
+                        badgeSituacao = '<span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-emerald-100 text-emerald-800 border border-emerald-200">✅ Disponível</span>';
+                        saldoClass = 'text-emerald-800';
+                    } else if (it.situacao === 'Estoque Baixo') {
+                        badgeSituacao = '<span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-200">⚠️ Estoque Baixo</span>';
+                        saldoClass = 'text-amber-700';
+                    } else if (it.situacao === 'Zerado') {
+                        badgeSituacao = '<span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-slate-100 text-slate-600 border border-slate-200">⬜ Zerado</span>';
+                        saldoClass = 'text-slate-500';
+                    } else {
+                        badgeSituacao = '<span class="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-rose-100 text-rose-800 border border-rose-200">🔻 Ajustar Saldo</span>';
+                        saldoClass = 'text-rose-700';
+                    }
+
+                    tb.innerHTML += `
+                        <tr class="hover:bg-slate-50 transition">
+                            <td class="p-3 text-center text-slate-400 font-bold">${idx + 1}</td>
+                            <td class="p-3 font-extrabold text-slate-800">${it.item}</td>
+                            <td class="p-3 text-right font-bold text-blue-900">${Number(it.recebidos_limpo || 0).toLocaleString('pt-BR')}</td>
+                            <td class="p-3 text-right font-bold text-amber-800">${Number(it.entregues_setores || 0).toLocaleString('pt-BR')}</td>
+                            <td class="p-3 text-right font-bold text-rose-700">${Number(it.devolucoes || 0).toLocaleString('pt-BR')}</td>
+                            <td class="p-3 text-right bg-emerald-50/50 font-black text-sm ${saldoClass}">${Number(it.saldo_estoque || 0).toLocaleString('pt-BR')}</td>
+                            <td class="p-3 text-center">${badgeSituacao}</td>
+                            <td class="p-3 text-center text-slate-500 font-semibold">${it.ultima_movimentacao || '-'}</td>
+                        </tr>
+                    `;
+                });
+
+                if (tf) {
+                    tf.innerHTML = `
+                        <tr>
+                            <td colspan="2" class="p-3 uppercase text-xs">Total Geral (${lista.length} itens)</td>
+                            <td class="p-3 text-right text-blue-900">${sumRec.toLocaleString('pt-BR')}</td>
+                            <td class="p-3 text-right text-amber-800">${sumEnt.toLocaleString('pt-BR')}</td>
+                            <td class="p-3 text-right text-rose-700">${sumDev.toLocaleString('pt-BR')}</td>
+                            <td class="p-3 text-right bg-emerald-100 text-emerald-950 text-sm">${sumSaldo.toLocaleString('pt-BR')}</td>
+                            <td colspan="2" class="p-3 text-center text-[10px] text-slate-500 font-bold">Saldo = Recebidos − Entregas − Devoluções</td>
+                        </tr>
+                    `;
+                }
+            }
+
+            function imprimirEstoqueRouparia() {
+                const el = document.getElementById('printableEstoqueRouparia');
+                if (!el) return;
+                const periodoTxt = document.getElementById('badgeEstoquePeriodo')?.textContent || 'Geral';
+                const html = `
+                    <div class="border-b-2 border-slate-900 pb-3 mb-4 flex justify-between items-center">
+                        <div>
+                            <span class="text-xs font-black uppercase text-blue-900 block">Prefeitura Municipal de São Luís • SEMUS</span>
+                            <h1 class="text-lg font-black uppercase">Posição de Estoque — Rouparia Hospitalar</h1>
+                            <p class="text-xs text-slate-500">Pronto Socorro do Anil (PS Anil) • Controle de Enxoval Disponível</p>
+                        </div>
+                        <div class="text-right text-xs">
+                            <span class="font-bold">${periodoTxt}</span><br>
+                            <span class="text-slate-400">Gerado em: ${new Date().toLocaleDateString('pt-BR')} às ${obterHoraAtual()}</span>
+                        </div>
+                    </div>
+                    ${el.innerHTML}
+                `;
+                imprimirDocumentoHtml(html, 'Estoque-Rouparia-PS-ANIL');
             }
 
             // Carregar Dropdowns de Configuração
@@ -3918,6 +4560,7 @@ def painel_principal():
                     if (fItemRoupa) fItemRoupa.innerHTML = '<option value="Todos">Todos os Itens</option>';
                     if (fSetorRoupa) fSetorRoupa.innerHTML = '<option value="Todos">Todos os Setores</option>';
 
+                    listaItensEnxovalOficiais = [];
                     itens.forEach(i => {
                         const opt = `<option value="${i.nome}">${i.nome}</option>`;
                         if (i.tipo === 'categoria_manutencao') {
@@ -3938,11 +4581,16 @@ def painel_principal():
                             if (fSetorRoupa) fSetorRoupa.innerHTML += opt;
                         }
                         if (i.tipo === 'item_enxoval') {
+                            listaItensEnxovalOficiais.push(i.nome);
                             selItemRoupa.innerHTML += opt;
                             if (editItemRoupa) editItemRoupa.innerHTML += opt;
                             if (fItemRoupa) fItemRoupa.innerHTML += opt;
                         }
                     });
+
+                    // Renderizar grade em lote de Recebidos Limpo e sincronizar modo do formulário
+                    renderizarGradeRecebidosLimpo();
+                    atualizarModoRouparia();
 
                     // Setar data de hoje nos inputs com calendário e horário atual
                     const hojeIso = formatarDataIsoHoje();
@@ -4003,17 +4651,75 @@ def painel_principal():
                 }
             }
 
-            // Salvar Rouparia
+            // Salvar Rouparia (Individual ou Lote para Recebidos Limpo)
             async function salvarRouparia(e) {
                 e.preventDefault();
                 const btn = document.getElementById('btnSalvarRouparia');
-                btn.disabled = true;
+                const tipoSelecionado = document.getElementById('roupaTipo').value;
 
+                // Modo Lote: Recebidos Limpo (todos os itens de enxoval preenchidos de uma vez)
+                if (tipoSelecionado === 'Recebidos Limpo') {
+                    const itensLote = [];
+                    document.querySelectorAll('.input-lote-enxoval').forEach(inp => {
+                        const qtd = parseFloat(inp.value) || 0;
+                        if (qtd > 0) {
+                            itensLote.push({
+                                item_enxoval: inp.getAttribute('data-item'),
+                                qtd_pecas: qtd
+                            });
+                        }
+                    });
+
+                    if (itensLote.length === 0) {
+                        mostrarToast('Informe a quantidade de pelo menos um item de enxoval.', 'erro');
+                        return;
+                    }
+
+                    btn.disabled = true;
+                    const payloadLote = {
+                        data: dataParaBr(document.getElementById('roupaData').value.trim()),
+                        horario: document.getElementById('roupaHorario').value.trim(),
+                        turno: document.getElementById('roupaTurno').value,
+                        tipo_registro: 'Recebidos Limpo',
+                        setor: document.getElementById('roupaSetor').value || 'Rouparia',
+                        peso_kg: parseFloat(document.getElementById('roupaPesoKg').value) || 0.0,
+                        responsavel_unidade: document.getElementById('roupaRespUnidade').value.trim(),
+                        responsavel_terceirizada: document.getElementById('roupaRespTerceirizada').value.trim(),
+                        inconformidade: document.getElementById('roupaInconformidade').value.trim(),
+                        itens: itensLote
+                    };
+
+                    try {
+                        const res = await fetch('/api/rouparia/lote', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify(payloadLote)
+                        });
+                        const d = await res.json();
+                        if (res.ok) {
+                            mostrarToast(d.mensagem);
+                            document.getElementById('formRouparia').reset();
+                            document.getElementById('roupaTipo').value = 'Recebidos Limpo';
+                            zerarLoteRecebidosLimpo();
+                            carregarDropdownsFormulario();
+                        } else {
+                            mostrarToast(d.detail || 'Erro ao salvar lote de Recebidos Limpo.', 'erro');
+                        }
+                    } catch (err) {
+                        mostrarToast('Erro de conexão.', 'erro');
+                    } finally {
+                        btn.disabled = false;
+                    }
+                    return;
+                }
+
+                // Modo Individual (Entrega aos Setores, Recolhimento Sujo, Devolução)
+                btn.disabled = true;
                 const payload = {
                     data: dataParaBr(document.getElementById('roupaData').value.trim()),
                     horario: document.getElementById('roupaHorario').value.trim(),
                     turno: document.getElementById('roupaTurno').value,
-                    tipo_registro: document.getElementById('roupaTipo').value,
+                    tipo_registro: tipoSelecionado,
                     item_enxoval: document.getElementById('roupaItem').value,
                     setor: document.getElementById('roupaSetor').value,
                     qtd_pecas: parseFloat(document.getElementById('roupaQtdPecas').value) || 0.0,
@@ -4032,7 +4738,9 @@ def painel_principal():
                     const d = await res.json();
                     if (res.ok) {
                         mostrarToast(d.mensagem);
+                        const tipoAnterior = tipoSelecionado;
                         document.getElementById('formRouparia').reset();
+                        document.getElementById('roupaTipo').value = tipoAnterior;
                         carregarDropdownsFormulario();
                     } else {
                         mostrarToast('Erro ao salvar movimentação de rouparia.', 'erro');
@@ -5807,7 +6515,14 @@ def painel_principal():
                     document.getElementById('editRoupaData').value = dataParaIso(reg.data || '');
                     document.getElementById('editRoupaHorario').value = reg.horario || '';
                     document.getElementById('editRoupaTurno').value = reg.turno || 'Matutino';
-                    document.getElementById('editRoupaTipo').value = reg.tipo_registro || 'Estoque';
+                    const tipoRaw = (reg.tipo_registro || '').trim().toLowerCase();
+                    let tipoNorm = reg.tipo_registro || 'Recebidos Limpo';
+                    if (['estoque', 'recebido lavanderia', 'recebido limpo', 'recebimento limpo', 'recebimento', 'recebidos limpo'].includes(tipoRaw)) {
+                        tipoNorm = 'Recebidos Limpo';
+                    } else if (tipoRaw.includes('devolu')) {
+                        tipoNorm = 'Devolução';
+                    }
+                    document.getElementById('editRoupaTipo').value = tipoNorm;
                     document.getElementById('editRoupaItem').value = reg.item_enxoval || '';
                     document.getElementById('editRoupaSetor').value = reg.setor || '';
                     document.getElementById('editRoupaQtdPecas').value = reg.qtd_pecas || 0;
