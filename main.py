@@ -562,6 +562,24 @@ def extrair_mes_ano(data_str: str) -> str:
             return f"{p[1]}/{p[0]}"
     return datetime.now().strftime("%m/%Y")
 
+def _mes_ano_atual() -> str:
+    return datetime.now().strftime("%m/%Y")
+
+def _ordenar_meses_validos(meses_raw, incluir_atual: bool = True):
+    validos = set()
+    for m in meses_raw:
+        if m and len(m) == 7 and "/" in m:
+            try:
+                mm, yyyy = m.split("/")
+                mm_i, yy_i = int(mm), int(yyyy)
+                if 1 <= mm_i <= 12 and 2000 <= yy_i <= 2100:
+                    validos.add(f"{mm_i:02d}/{yy_i:04d}")
+            except:
+                pass
+    if incluir_atual:
+        validos.add(_mes_ano_atual())
+    return sorted(list(validos), key=lambda x: (int(x.split("/")[1]), int(x.split("/")[0])), reverse=True)
+
 # --- MANUTENÇÃO ---
 @app.post("/api/manutencao")
 def criar_manutencao(dados: ManutencaoCreate, db: Session = Depends(get_db)):
@@ -1097,7 +1115,9 @@ def salvar_parametro(dados: ParametroUpdate, db: Session = Depends(get_db)):
 # 4. PAINEL CONSOLIDADO DE INDICADORES (FÓRMULAS EXATAS - IMAGEM 6)
 # ==============================================================================
 @app.get("/api/consolidado")
-def obter_consolidado(mes_ano: str = Query("Todos"), db: Session = Depends(get_db)):
+def obter_consolidado(mes_ano: str = Query(""), db: Session = Depends(get_db)):
+    if not mes_ano:
+        mes_ano = _mes_ano_atual()
     # 1. Filtros por Mês/Ano
     q_manut = db.query(Manutencao)
     q_roupa = db.query(Rouparia)
@@ -1170,11 +1190,10 @@ def obter_consolidado(mes_ano: str = Query("Todos"), db: Session = Depends(get_d
     custo_kg = float(param_custo.valor) if param_custo and param_custo.valor else 0.0
     custo_total_lavanderia = round(enxoval_sujo_kg * custo_kg, 2)
     
-    # Obter lista de Meses/Anos únicos disponíveis para o filtro
+    # Obter lista de Meses/Anos únicos disponíveis para o filtro (sempre incluindo o mês atual)
     meses_manut = db.query(Manutencao.mes_ano).distinct().all()
     meses_roupa = db.query(Rouparia.mes_ano).distinct().all()
-    meses_set = set([m[0] for m in meses_manut if m[0]] + [r[0] for r in meses_roupa if r[0]])
-    meses_disponiveis = sorted(list(meses_set), reverse=True)
+    meses_disponiveis = _ordenar_meses_validos([m[0] for m in meses_manut if m[0]] + [r[0] for r in meses_roupa if r[0]])
     
     return {
         "mes_ano_selecionado": mes_ano,
@@ -1210,7 +1229,12 @@ def obter_consolidado(mes_ano: str = Query("Todos"), db: Session = Depends(get_d
 # 5. RELATÓRIOS DETALHADOS (IMAGEM 4 - STATUS, CATEGORIAS, SETORES E MATRIZ)
 # ==============================================================================
 @app.get("/api/relatorios/manutencao")
-def obter_relatorio_manutencao(mes_ano: str = Query("Todos"), db: Session = Depends(get_db)):
+def obter_relatorio_manutencao(mes_ano: str = Query(""), db: Session = Depends(get_db)):
+    if not mes_ano:
+        mes_ano = _mes_ano_atual()
+    meses_manut = db.query(Manutencao.mes_ano).distinct().all()
+    meses_roupa = db.query(Rouparia.mes_ano).distinct().all()
+    meses_disponiveis = _ordenar_meses_validos([m[0] for m in meses_manut if m[0]] + [r[0] for r in meses_roupa if r[0]])
     q = db.query(Manutencao)
     if mes_ano != "Todos":
         q = q.filter(Manutencao.mes_ano == mes_ano)
@@ -1277,6 +1301,8 @@ def obter_relatorio_manutencao(mes_ano: str = Query("Todos"), db: Session = Depe
     itens_unicos = set(item_labels.values())
         
     return {
+        "meses_disponiveis": meses_disponiveis,
+        "mes_selecionado": mes_ano,
         "total_geral": len(registros),
         "status": status_contagem,
         "categorias": categoria_contagem,
@@ -1289,21 +1315,12 @@ def obter_relatorio_manutencao(mes_ano: str = Query("Todos"), db: Session = Depe
 # 5.0 INDICADORES E GRÁFICOS ANALÍTICOS DE ROUPARIA
 # ==============================================================================
 @app.get("/api/relatorios/rouparia/graficos")
-def obter_relatorio_rouparia_graficos(mes_ano: str = Query("Todos"), db: Session = Depends(get_db)):
-    # 1. Obter lista de meses disponíveis na base de rouparia
+def obter_relatorio_rouparia_graficos(mes_ano: str = Query(""), db: Session = Depends(get_db)):
+    if not mes_ano:
+        mes_ano = _mes_ano_atual()
+    # 1. Obter lista de meses disponíveis na base de rouparia (sempre incluindo o mês atual)
     meses_brutos = db.query(Rouparia.mes_ano).distinct().all()
-    meses_validos = set()
-    for m in meses_brutos:
-        if m[0] and len(m[0]) == 7 and "/" in m[0]:
-            meses_validos.add(m[0])
-    
-    def parse_mes_br(m_str):
-        try:
-            pts = m_str.split("/")
-            return (int(pts[1]), int(pts[0]))
-        except:
-            return (0, 0)
-    meses_disponiveis = sorted(list(meses_validos), key=parse_mes_br, reverse=True)
+    meses_disponiveis = _ordenar_meses_validos([m[0] for m in meses_brutos if m[0]])
 
     # 2. Consulta filtrada por Mês/Ano
     q = db.query(Rouparia)
@@ -1417,24 +1434,36 @@ def obter_relatorio_rouparia_graficos(mes_ano: str = Query("Todos"), db: Session
 # 5.1 DOCUMENTOS OFICIAIS DE ROUPARIA (RELATÓRIO DIÁRIO, ENXOVAL ENTREGUE, PESO SUJO)
 # ==============================================================================
 @app.get("/api/relatorios/rouparia/documentos")
-def obter_documentos_rouparia(data: str = Query("01/08/2026"), db: Session = Depends(get_db)):
+def obter_documentos_rouparia(data: str = Query(""), db: Session = Depends(get_db)):
     # 1. Obter itens de enxoval oficiais (estritamente os 20 itens oficiais da planilha física)
     itens_nomes = ITENS_OFICIAIS_ENXOVAL
 
-    # 2. Datas disponíveis na base de Rouparia
+    # 2. Datas disponíveis na base de Rouparia (priorizando o mês atual)
+    hoje_br = datetime.now().strftime("%d/%m/%Y")
+    mes_atual = _mes_ano_atual()
     datas_brutas = db.query(Rouparia.data).distinct().all()
-    datas_disponiveis = [r[0] for r in datas_brutas if r[0] and "/" in r[0]]
+    datas_set = set()
+    for r in datas_brutas:
+        if r[0] and "/" in r[0]:
+            try:
+                pts = r[0].split("/")
+                if len(pts) == 3 and 2000 <= int(pts[2]) <= 2100 and 1 <= int(pts[1]) <= 12 and 1 <= int(pts[0]) <= 31:
+                    datas_set.add(f"{int(pts[0]):02d}/{int(pts[1]):02d}/{int(pts[2]):04d}")
+            except:
+                pass
+    datas_set.add(hoje_br)
     def parse_data_br(d_str):
         try:
             pts = d_str.split("/")
             return (int(pts[2]), int(pts[1]), int(pts[0]))
         except:
             return (0, 0, 0)
-    datas_disponiveis = sorted(list(set(datas_disponiveis)), key=parse_data_br, reverse=True)
-    if not datas_disponiveis:
-        datas_disponiveis = ["01/08/2026"]
+    datas_disponiveis = sorted(list(datas_set), key=parse_data_br, reverse=True)
 
-    data_consulta = data if (data and data in datas_disponiveis) else datas_disponiveis[0]
+    # Por padrão, selecionar a data mais recente do mês atual (ou hoje)
+    datas_mes_atual = [dt for dt in datas_disponiveis if dt.endswith(f"/{mes_atual}")]
+    data_padrao = datas_mes_atual[0] if datas_mes_atual else hoje_br
+    data_consulta = data if (data and data in datas_disponiveis) else data_padrao
 
     # 3. Registros do dia selecionado
     registros_dia = db.query(Rouparia).filter(Rouparia.data == data_consulta).all()
@@ -1518,15 +1547,13 @@ def obter_documentos_rouparia(data: str = Query("01/08/2026"), db: Session = Dep
             it_key = next((x for x in itens_nomes if x.lower() == it.lower()), it)
             entregas_areas[st]["itens"][it_key] = entregas_areas[st]["itens"].get(it_key, 0) + int(r.qtd_pecas or 0)
 
-    # 7. Documento 3: Planilha de Peso do Enxoval Sujo (Doc 02)
+    # 7. Documento 3: Planilha de Peso do Enxoval Sujo (Doc 02 - somente mês da data selecionada)
     q_sujo = db.query(Rouparia).filter(Rouparia.tipo_registro.ilike("%Recolhimento Sujo%"))
     regs_sujo = q_sujo.filter(Rouparia.data == data_consulta).order_by(Rouparia.id.asc()).all()
     if not regs_sujo and "/" in data_consulta:
         p = data_consulta.split("/")
         mes_ano_ref = f"{p[1]}/{p[2]}"
         regs_sujo = q_sujo.filter(Rouparia.mes_ano == mes_ano_ref).order_by(Rouparia.id.asc()).all()
-    if not regs_sujo:
-        regs_sujo = q_sujo.order_by(Rouparia.id.asc()).limit(30).all()
 
     lista_sujo = []
     tot_h = 0.0
@@ -1571,8 +1598,13 @@ def obter_documentos_rouparia(data: str = Query("01/08/2026"), db: Session = Dep
 # 6. EXPORTAÇÕES EXCEL E CSV (MANUTENÇÃO, ROUPARIA E CONSOLIDADO)
 # ==============================================================================
 @app.get("/api/exportar/manutencao/excel")
-def exportar_manutencao_excel(db: Session = Depends(get_db)):
-    registros = db.query(Manutencao).order_by(Manutencao.id.asc()).all()
+def exportar_manutencao_excel(mes_ano: str = Query(""), db: Session = Depends(get_db)):
+    if not mes_ano:
+        mes_ano = _mes_ano_atual()
+    q_exp = db.query(Manutencao)
+    if mes_ano != "Todos":
+        q_exp = q_exp.filter(Manutencao.mes_ano == mes_ano)
+    registros = q_exp.order_by(Manutencao.id.asc()).all()
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "BD_Manutencao"
@@ -1643,7 +1675,9 @@ def exportar_manutencao_excel(db: Session = Depends(get_db)):
     )
 
 @app.get("/api/exportar/consolidado/excel")
-def exportar_consolidado_excel(mes_ano: str = Query("Todos"), db: Session = Depends(get_db)):
+def exportar_consolidado_excel(mes_ano: str = Query(""), db: Session = Depends(get_db)):
+    if not mes_ano:
+        mes_ano = _mes_ano_atual()
     data_cons = obter_consolidado(mes_ano, db)
     m = data_cons["manutencao"]
     r = data_cons["rouparia"]
@@ -2102,10 +2136,10 @@ def painel_principal():
                             <svg class="w-4 h-4 text-emerald-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
                             Exportar Consolidado (.xlsx)
                         </button>
-                        <a href="/api/exportar/manutencao/excel" target="_blank" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-300 rounded-lg transition shadow-sm">
+                        <button onclick="baixarManutencaoExcel()" class="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-blue-800 bg-blue-50 hover:bg-blue-100 border border-blue-300 rounded-lg transition shadow-sm">
                             <svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
                             BD Manutenção (.xlsx)
-                        </a>
+                        </button>
 
                         <!-- Perfil e Logout -->
                         <div class="flex items-center gap-2 border-l border-slate-300 pl-3 ml-1">
@@ -3052,7 +3086,7 @@ def painel_principal():
                         <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 bg-slate-50 rounded-xl border border-slate-200 text-xs">
                             <div>
                                 <span class="block text-[10px] font-bold text-slate-500 uppercase">Data de Referência</span>
-                                <span id="diarioDataRef" class="font-extrabold text-blue-900 text-sm">01/08/2026</span>
+                                <span id="diarioDataRef" class="font-extrabold text-blue-900 text-sm">-</span>
                             </div>
                             <div>
                                 <span class="block text-[10px] font-bold text-slate-500 uppercase">Horário de Funcionamento</span>
@@ -3230,7 +3264,7 @@ def painel_principal():
                                 <span class="block font-extrabold text-slate-700">DOC Nº: SEMUS/SUPDAM /Plan.Enx.Entr.Áreas./ 01</span>
                                 <div class="flex items-center justify-end gap-2 mt-0.5">
                                     <span class="text-slate-500 font-semibold">Unidade: PS Anil</span>
-                                    <span class="font-black text-blue-900 bg-blue-50 px-2 py-0.5 rounded border border-blue-200" id="enxovalDataRef">DATA: 01/08/2026</span>
+                                    <span class="font-black text-blue-900 bg-blue-50 px-2 py-0.5 rounded border border-blue-200" id="enxovalDataRef">DATA: -</span>
                                 </div>
                             </div>
                         </div>
@@ -3269,7 +3303,7 @@ def painel_principal():
                             </div>
                             <div class="text-right">
                                 <span class="block text-[11px] font-extrabold text-slate-700">DOC Nº: SEMUS/SUPDAM/Plan.Peso.Enx.Sujo./01</span>
-                                <span class="text-xs font-black text-blue-900" id="pesoSujoDataRef">DATA: 01/08/2026</span>
+                                <span class="text-xs font-black text-blue-900" id="pesoSujoDataRef">DATA: -</span>
                             </div>
                         </div>
 
@@ -4152,6 +4186,53 @@ def painel_principal():
                 return `${ano}-${mes}-${dia}`;
             }
 
+            function obterMesAnoAtual() {
+                const d = new Date();
+                const mes = String(d.getMonth() + 1).padStart(2, '0');
+                const ano = d.getFullYear();
+                return `${mes}/${ano}`;
+            }
+
+            // Garante que o seletor contenha o mês atual e comece selecionado nele por padrão
+            function garantirOpcaoMesAtual(selectEl, selecionarSeInicial = true) {
+                const mesAtual = obterMesAnoAtual();
+                if (!selectEl) return mesAtual;
+                if (!Array.from(selectEl.options).some(o => o.value === mesAtual)) {
+                    const opt = document.createElement('option');
+                    opt.value = mesAtual;
+                    opt.textContent = `${mesAtual} (Mês Atual)`;
+                    if (selectEl.options.length > 0 && selectEl.options[0].value === 'Todos') {
+                        selectEl.insertBefore(opt, selectEl.options[1] || null);
+                    } else {
+                        selectEl.insertBefore(opt, selectEl.firstChild);
+                    }
+                }
+                if (selecionarSeInicial && !selectEl.dataset.mesInicializado) {
+                    selectEl.value = mesAtual;
+                    selectEl.dataset.mesInicializado = '1';
+                }
+                return selectEl.value || mesAtual;
+            }
+
+            function preencherSelectMeses(selectEl, mesesDisponiveis, padraoMesAtual = true) {
+                if (!selectEl || !Array.isArray(mesesDisponiveis)) return;
+                const mesAtual = obterMesAnoAtual();
+                const valorAntes = selectEl.dataset.mesInicializado ? selectEl.value : (padraoMesAtual ? mesAtual : (selectEl.value || 'Todos'));
+                const primeiraOpcaoTodos = (selectEl.options.length > 0 && selectEl.options[0].value === 'Todos') ? selectEl.options[0].textContent : 'Todos os Meses';
+
+                const listaUnica = Array.from(new Set([mesAtual, ...mesesDisponiveis]));
+                selectEl.innerHTML = `<option value="Todos">${primeiraOpcaoTodos}</option>`;
+                listaUnica.forEach(m => {
+                    const opt = document.createElement('option');
+                    opt.value = m;
+                    opt.textContent = (m === mesAtual) ? `${m} (Mês Atual)` : m;
+                    selectEl.appendChild(opt);
+                });
+
+                selectEl.value = Array.from(selectEl.options).some(o => o.value === valorAntes) ? valorAntes : (padraoMesAtual ? mesAtual : 'Todos');
+                selectEl.dataset.mesInicializado = '1';
+            }
+
             function obterHoraAtual() {
                 const d = new Date();
                 const h = String(d.getHours()).padStart(2, '0');
@@ -4754,35 +4835,25 @@ def painel_principal():
 
             // Carregar Consolidado de Indicadores
             async function carregarConsolidado() {
-                const mes = document.getElementById('consolidadoFiltroMes').value;
+                const selMes = document.getElementById('consolidadoFiltroMes');
+                const selRel = document.getElementById('relatorioFiltroMes');
+                const fMesManut = document.getElementById('filtroManutMesAno');
+                const fMesRoupa = document.getElementById('filtroRoupaMesAno');
+                const mes = garantirOpcaoMesAtual(selMes, true);
+                garantirOpcaoMesAtual(selRel, true);
+                garantirOpcaoMesAtual(fMesManut, true);
+                garantirOpcaoMesAtual(fMesRoupa, true);
+
                 try {
                     const res = await fetch(`/api/consolidado?mes_ano=${encodeURIComponent(mes)}`);
                     const d = await res.json();
 
-                    // Preencher Dropdown de Meses se necessário
-                    const selMes = document.getElementById('consolidadoFiltroMes');
-                    const selRel = document.getElementById('relatorioFiltroMes');
-                    const fMesManut = document.getElementById('filtroManutMesAno');
-                    const fMesRoupa = document.getElementById('filtroRoupaMesAno');
+                    // Preencher Dropdowns de Meses mantendo mês atual como padrão inicial
                     if (d.meses_disponiveis) {
-                        if (selMes && selMes.options.length <= 1) {
-                            d.meses_disponiveis.forEach(m => {
-                                const opt = `<option value="${m}">${m}</option>`;
-                                selMes.innerHTML += opt;
-                                if (selRel) selRel.innerHTML += opt;
-                            });
-                            selMes.value = d.mes_ano_selecionado;
-                        }
-                        if (fMesManut && fMesManut.options.length <= 1) {
-                            d.meses_disponiveis.forEach(m => {
-                                fMesManut.innerHTML += `<option value="${m}">${m}</option>`;
-                            });
-                        }
-                        if (fMesRoupa && fMesRoupa.options.length <= 1) {
-                            d.meses_disponiveis.forEach(m => {
-                                fMesRoupa.innerHTML += `<option value="${m}">${m}</option>`;
-                            });
-                        }
+                        preencherSelectMeses(selMes, d.meses_disponiveis, true);
+                        preencherSelectMeses(selRel, d.meses_disponiveis, true);
+                        preencherSelectMeses(fMesManut, d.meses_disponiveis, true);
+                        preencherSelectMeses(fMesRoupa, d.meses_disponiveis, true);
                     }
 
                     document.getElementById('consolidadoLabelMes').textContent = `Mês/Ano: ${d.mes_ano_selecionado}`;
@@ -4813,8 +4884,18 @@ def painel_principal():
             }
 
             function baixarConsolidadoExcel() {
-                const mes = document.getElementById('consolidadoFiltroMes').value || 'Todos';
+                const sel = document.getElementById('consolidadoFiltroMes');
+                const mes = garantirOpcaoMesAtual(sel, true) || obterMesAnoAtual();
                 window.open(`/api/exportar/consolidado/excel?mes_ano=${encodeURIComponent(mes)}`, '_blank');
+            }
+
+            function baixarManutencaoExcel() {
+                const fMesManut = document.getElementById('filtroManutMesAno');
+                const selRel = document.getElementById('relatorioFiltroMes');
+                const mes = (fMesManut && fMesManut.dataset.mesInicializado ? fMesManut.value : null)
+                    || (selRel && selRel.dataset.mesInicializado ? selRel.value : null)
+                    || obterMesAnoAtual();
+                window.open(`/api/exportar/manutencao/excel?mes_ano=${encodeURIComponent(mes)}`, '_blank');
             }
 
             async function enviarPlanilhaExcel(event) {
@@ -4849,14 +4930,18 @@ def painel_principal():
 
             // Carregar Relatórios & Gráficos (Imagem 4)
             async function carregarRelatorios() {
+                const selRel = document.getElementById('relatorioFiltroMes');
+                const mes = garantirOpcaoMesAtual(selRel, true);
                 if (typeof subAbaRelatorioAtiva !== 'undefined' && subAbaRelatorioAtiva === 'rouparia_graficos') {
                     carregarGraficosRouparia();
                     return;
                 }
-                const mes = document.getElementById('relatorioFiltroMes').value;
                 try {
                     const res = await fetch(`/api/relatorios/manutencao?mes_ano=${encodeURIComponent(mes)}`);
                     const d = await res.json();
+                    if (d.meses_disponiveis) {
+                        preencherSelectMeses(selRel, d.meses_disponiveis, true);
+                    }
 
                     // 1. Tabela e Gráfico de Status
                     const tbStatus = document.getElementById('tabelaRelatorioStatus');
@@ -5114,21 +5199,15 @@ def painel_principal():
 
             // Carregar Gráficos e Indicadores de Rouparia
             async function carregarGraficosRouparia() {
-                const mes = document.getElementById('relatorioFiltroMes') ? document.getElementById('relatorioFiltroMes').value : 'Todos';
+                const selRel = document.getElementById('relatorioFiltroMes');
+                const mes = garantirOpcaoMesAtual(selRel, true);
                 try {
                     const res = await fetch(`/api/relatorios/rouparia/graficos?mes_ano=${encodeURIComponent(mes)}`);
                     const d = await res.json();
 
                     // Garantir que as opções de meses estejam sincronizadas
-                    const selRel = document.getElementById('relatorioFiltroMes');
-                    if (selRel && d.meses_disponiveis && selRel.options.length <= 1) {
-                        d.meses_disponiveis.forEach(m => {
-                            const opt = document.createElement('option');
-                            opt.value = m;
-                            opt.textContent = m;
-                            selRel.appendChild(opt);
-                        });
-                        if (d.mes_selecionado) selRel.value = d.mes_selecionado;
+                    if (selRel && d.meses_disponiveis) {
+                        preencherSelectMeses(selRel, d.meses_disponiveis, true);
                     }
 
                     // 1. Atualizar KPIs
@@ -5385,7 +5464,7 @@ def painel_principal():
             // Carregar Documentos Oficiais da Rouparia (Imagens 1, 2 e 3)
             async function carregarDocumentosRouparia() {
                 const selData = document.getElementById('relatorioFiltroDataRoupa');
-                const dataVal = (selData && selData.value) ? selData.value : '01/08/2026';
+                const dataVal = (selData && selData.value) ? selData.value : '';
                 try {
                     const res = await fetch(`/api/relatorios/rouparia/documentos?data=${encodeURIComponent(dataVal)}`);
                     if (!res.ok) throw new Error('Falha ao carregar documentos');
@@ -5955,8 +6034,8 @@ def painel_principal():
             async function carregarHistorico() {
                 const busca = document.getElementById('filtroBuscaGeral') ? document.getElementById('filtroBuscaGeral').value.trim() : '';
 
-                // Filtros Manutenção
-                const mMesAno = document.getElementById('filtroManutMesAno') ? document.getElementById('filtroManutMesAno').value : 'Todos';
+                // Filtros Manutenção (sempre inicia no mês atual)
+                const mMesAno = garantirOpcaoMesAtual(document.getElementById('filtroManutMesAno'), true);
                 const mTurno = document.getElementById('filtroManutTurno') ? document.getElementById('filtroManutTurno').value : 'Todos';
                 const mStatus = document.getElementById('filtroManutStatus') ? document.getElementById('filtroManutStatus').value : 'Todos';
                 const mTipo = document.getElementById('filtroManutTipo') ? document.getElementById('filtroManutTipo').value : 'Todos';
@@ -5964,8 +6043,8 @@ def painel_principal():
                 const mSetor = document.getElementById('filtroManutSetor') ? document.getElementById('filtroManutSetor').value : 'Todos';
                 const mRetrabalho = document.getElementById('filtroManutRetrabalho') ? document.getElementById('filtroManutRetrabalho').value : 'Todos';
 
-                // Filtros Rouparia
-                const rMesAno = document.getElementById('filtroRoupaMesAno') ? document.getElementById('filtroRoupaMesAno').value : 'Todos';
+                // Filtros Rouparia (sempre inicia no mês atual)
+                const rMesAno = garantirOpcaoMesAtual(document.getElementById('filtroRoupaMesAno'), true);
                 const rTipo = document.getElementById('filtroRoupaTipo') ? document.getElementById('filtroRoupaTipo').value : 'Todos';
                 const rItem = document.getElementById('filtroRoupaItem') ? document.getElementById('filtroRoupaItem').value : 'Todos';
                 const rSetor = document.getElementById('filtroRoupaSetor') ? document.getElementById('filtroRoupaSetor').value : 'Todos';
@@ -6117,7 +6196,12 @@ def painel_principal():
                 selIds.forEach(id => {
                     const sel = document.getElementById(id);
                     if (sel) {
-                        sel.selectedIndex = 0;
+                        if (id === 'filtroManutMesAno' || id === 'filtroRoupaMesAno') {
+                            delete sel.dataset.mesInicializado;
+                            garantirOpcaoMesAtual(sel, true);
+                        } else {
+                            sel.selectedIndex = 0;
+                        }
                     }
                 });
 
