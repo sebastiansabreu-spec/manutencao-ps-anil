@@ -8,6 +8,7 @@ import io
 import csv
 import re
 import os
+import unicodedata
 
 # OpenPyXL para exportação de planilhas Excel formatadas
 try:
@@ -153,6 +154,185 @@ ITENS_OFICIAIS_ENXOVAL = [
     "Saco Hamper",
     "Pano de Biombo"
 ]
+
+# ==============================================================================
+# 1.1 NORMALIZAÇÃO CANÔNICA (Evita itens duplicados nos gráficos e relatórios)
+# ==============================================================================
+def _chave_normalizada(texto: str) -> str:
+    if not texto:
+        return ""
+    t = unicodedata.normalize("NFKD", str(texto).strip())
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    t = re.sub(r"\s+", " ", t).lower().strip()
+    return t
+
+def _tem_acento(texto: str) -> bool:
+    return any(ord(c) > 127 for c in (texto or ""))
+
+def _escolher_melhor_rotulo(atual: str, candidato: str) -> str:
+    if not atual:
+        return candidato
+    # Preferir versão com acentuação correta e sem ser tudo maiúsculo/minúsculo
+    score_atual = (2 if _tem_acento(atual) else 0) + (1 if not atual.isupper() and not atual.islower() else 0)
+    score_cand = (2 if _tem_acento(candidato) else 0) + (1 if not candidato.isupper() and not candidato.islower() else 0)
+    return candidato if score_cand > score_atual else atual
+
+_MAPA_ITENS_ENXOVAL = {_chave_normalizada(nome): nome for nome in ITENS_OFICIAIS_ENXOVAL}
+
+_MAPA_CATEGORIAS_MANUT = {
+    "eletrica": "Elétrica",
+    "sistema hidrossanitarios": "Sistema Hidrossanitários",
+    "sistema hidrossanitario": "Sistema Hidrossanitários",
+    "hidrossanitarios": "Sistema Hidrossanitários",
+    "manutencao predial": "Manutenção Predial",
+    "climatizacao": "Climatização",
+    "controle de pragas": "Controle de Pragas",
+    "gases medicinais": "Gases Medicinais",
+    "gas de cozinha": "Gás de Cozinha",
+    "residuos / bital": "Resíduos / Bital",
+    "residuos/bital": "Resíduos / Bital",
+    "materiais descartaveis": "Materiais Descartáveis",
+    "serralheria / mobiliario": "Serralheria / Mobiliário",
+    "serralheria/mobiliario": "Serralheria / Mobiliário",
+    "ti / telefonia": "TI / Telefonia",
+    "gerador de energia": "Gerador de Energia",
+    "equipamentos clinicos e hospitalares": "Equipamentos Clínicos e Hospitalares",
+    "equipamentos clinicos e hospitalres": "Equipamentos Clínicos e Hospitalares",
+}
+
+_MAPA_STATUS_MANUT = {
+    "concluido": "Concluído",
+    "pendente": "Pendente",
+    "solicitado": "Solicitado",
+    "ok": "Ok",
+    "em andamento": "Em Andamento",
+    "cancelado": "Cancelado",
+}
+
+_MAPA_SETORES = {
+    "cme - area suja": "CME (Área Suja)",
+    "cme (area suja)": "CME (Área Suja)",
+    "cme area suja": "CME (Área Suja)",
+    "cme - area limpa": "CME (Área Limpa)",
+    "cme (area limpa)": "CME (Área Limpa)",
+    "cme area limpa": "CME (Área Limpa)",
+    "triagem": "Triagem",
+    "triagem / acolhimento": "Triagem",
+    "triagem/acolhimento": "Triagem",
+    "area de residuos": "Área de Resíduos",
+    "area externa": "Área Externa",
+    "dormitorio": "Dormitório",
+    "sala de reunioes": "Sala de Reuniões",
+    "recepcao": "Recepção",
+    "sala de observacao": "Sala de Observação",
+    "sala de medicacao": "Sala de Medicação",
+    "estabilizacao": "Estabilização",
+    "farmacia": "Farmácia",
+    "ambulatorio geral": "Ambulatório Geral",
+    "servico social": "Serviço Social",
+    "refeitorio": "Refeitório",
+    "direcao": "Direção",
+    "sala medica": "Sala Médica",
+    "descanso medico": "Descanso Médico",
+    "consultorio ambulatorio": "Consultório Ambulatório",
+    "consult. urgencia e emergencia": "Consult. Urgência e Emergência",
+    "consult. medico / superv.": "Consult. Médico / Superv.",
+    "lavare (lavanderia)": "LAVARE (Lavanderia)",
+}
+
+_MAPA_ITENS_MANUT = {
+    "colchoes": "Colchão",
+    "colchao": "Colchão",
+    "porta": "Porta",
+    "lampada / tomada": "Lâmpada / Tomada",
+    "valvula de oxigenio (fluxometro)": "Válvula de Oxigênio (Fluxômetro)",
+    "oxigenio medicinal": "Oxigênio Medicinal",
+    "gas de cozinha": "Gás de Cozinha",
+    "vaso sanitario": "Vaso Sanitário",
+    "macaneta": "Maçaneta",
+    "cisterna / cx. d'agua": "Cisterna / Cx. D'Água",
+    "dispenser de alcool": "Dispenser de Álcool",
+    "descarga de vaso sanitario": "Descarga de Vaso Sanitário",
+    "descupinizacao": "Descupinização",
+    "regua de gases": "Régua de Gases",
+    "manometro": "Manômetro",
+    "porta de aluminio": "Porta de Alumínio",
+}
+
+_MAPA_TIPOS_ROUPARIA = {
+    "devolucao": "Devolução",
+    "devolucao inconformidade": "Devolução",
+    "devolucao por inconformidade": "Devolução",
+    "devolucao por nao conformidade": "Devolução",
+    "recebidos limpo": "Recebidos Limpo",
+    "recebido limpo": "Recebidos Limpo",
+    "recebimento limpo": "Recebidos Limpo",
+    "recebido lavanderia": "Recebidos Limpo",
+    "recebimento": "Recebidos Limpo",
+    "entrega aos setores": "Entrega aos Setores",
+    "entrega setor": "Entrega aos Setores",
+    "entrega setores": "Entrega aos Setores",
+    "recolhimento sujo": "Recolhimento Sujo",
+    "recolhimento interno": "Recolhimento Interno",
+    "estoque": "Estoque",
+}
+
+_MAPA_TURNOS = {
+    "matutino": "Matutino",
+    "vespertino": "Vespertino",
+    "noturno": "Noturno",
+    "diurno": "Diurno",
+}
+
+def normalizar_categoria_manutencao(valor: str) -> str:
+    txt = re.sub(r"\s+", " ", (valor or "").strip())
+    if not txt:
+        return "Outros"
+    txt = re.sub(r"(?i)hospitalres", "Hospitalares", txt)
+    if "," in txt:
+        partes = [normalizar_categoria_manutencao(p) for p in txt.split(",") if p.strip()]
+        return ", ".join(partes)
+    chave = _chave_normalizada(txt)
+    return _MAPA_CATEGORIAS_MANUT.get(chave, txt)
+
+def normalizar_status_manutencao(valor: str) -> str:
+    txt = re.sub(r"\s+", " ", (valor or "").strip())
+    if not txt:
+        return "Pendente"
+    return _MAPA_STATUS_MANUT.get(_chave_normalizada(txt), txt)
+
+def normalizar_setor(valor: str) -> str:
+    txt = re.sub(r"\s+", " ", (valor or "").strip())
+    if not txt:
+        return "Não informado"
+    return _MAPA_SETORES.get(_chave_normalizada(txt), txt)
+
+def normalizar_item_manutencao(valor: str) -> str:
+    txt = re.sub(r"\s+", " ", (valor or "").strip())
+    if not txt:
+        return "Diversos"
+    return _MAPA_ITENS_MANUT.get(_chave_normalizada(txt), txt)
+
+def normalizar_tipo_rouparia(valor: str) -> str:
+    txt = re.sub(r"\s+", " ", (valor or "").strip())
+    if not txt:
+        return "Outros"
+    return _MAPA_TIPOS_ROUPARIA.get(_chave_normalizada(txt), txt)
+
+def normalizar_item_enxoval(valor: str) -> str:
+    txt = re.sub(r"\s+", " ", (valor or "").strip())
+    if not txt:
+        return "Não informado"
+    # Normaliza espaços ao redor de 'x' dentro de medidas, ex: (80 x 80) -> (80x80)
+    txt_compacto = re.sub(r"\(\s*(\d+[.,]?\d*)\s*x\s*(\d+[.,]?\d*)\s*\)", r"(\1x\2)", txt, flags=re.IGNORECASE)
+    chave = _chave_normalizada(txt_compacto)
+    return _MAPA_ITENS_ENXOVAL.get(chave, txt)
+
+def normalizar_turno(valor: str) -> str:
+    txt = re.sub(r"\s+", " ", (valor or "").strip())
+    if not txt:
+        return "Matutino"
+    return _MAPA_TURNOS.get(_chave_normalizada(txt), txt)
 
 def gerar_hash_senha(senha: str) -> str:
     return hashlib.sha256(senha.encode('utf-8')).hexdigest()
@@ -393,17 +573,17 @@ def criar_manutencao(dados: ManutencaoCreate, db: Session = Depends(get_db)):
         data=data_str,
         mes_ano=mes_ano_str,
         horario=horario_str,
-        turno=dados.turno,
-        categoria=dados.categoria,
+        turno=normalizar_turno(dados.turno),
+        categoria=normalizar_categoria_manutencao(dados.categoria),
         tipo_manutencao=dados.tipo_manutencao,
-        item=dados.item,
-        setor=dados.setor,
+        item=normalizar_item_manutencao(dados.item),
+        setor=normalizar_setor(dados.setor),
         descricao=dados.descricao,
         quantidade=dados.quantidade,
         numero_chamado=dados.numero_chamado,
         responsavel_entrega=dados.responsavel_entrega,
         responsavel_recebimento=dados.responsavel_recebimento,
-        status=dados.status,
+        status=normalizar_status_manutencao(dados.status),
         data_conclusao=dados.data_conclusao,
         observacoes=dados.observacoes,
         retrabalho=dados.retrabalho
@@ -473,17 +653,17 @@ def atualizar_manutencao(id: int, dados: ManutencaoUpdate, db: Session = Depends
     reg.data = normalizar_data(dados.data)
     reg.mes_ano = extrair_mes_ano(dados.data)
     reg.horario = dados.horario
-    reg.turno = dados.turno
-    reg.categoria = dados.categoria
+    reg.turno = normalizar_turno(dados.turno)
+    reg.categoria = normalizar_categoria_manutencao(dados.categoria)
     reg.tipo_manutencao = dados.tipo_manutencao
-    reg.item = dados.item
-    reg.setor = dados.setor
+    reg.item = normalizar_item_manutencao(dados.item)
+    reg.setor = normalizar_setor(dados.setor)
     reg.descricao = dados.descricao
     reg.quantidade = dados.quantidade
     reg.numero_chamado = dados.numero_chamado
     reg.responsavel_entrega = dados.responsavel_entrega
     reg.responsavel_recebimento = dados.responsavel_recebimento
-    reg.status = dados.status
+    reg.status = normalizar_status_manutencao(dados.status)
     reg.data_conclusao = normalizar_data(dados.data_conclusao) if dados.data_conclusao else ""
     
     # Acrescenta observação/nota de auditoria quando o item é editado
@@ -535,10 +715,10 @@ def criar_rouparia(dados: RoupariaCreate, db: Session = Depends(get_db)):
         data=data_str,
         mes_ano=mes_ano_str,
         horario=horario_str,
-        turno=dados.turno,
-        tipo_registro=dados.tipo_registro,
-        item_enxoval=dados.item_enxoval,
-        setor=dados.setor,
+        turno=normalizar_turno(dados.turno),
+        tipo_registro=normalizar_tipo_rouparia(dados.tipo_registro),
+        item_enxoval=normalizar_item_enxoval(dados.item_enxoval),
+        setor=normalizar_setor(dados.setor),
         qtd_pecas=dados.qtd_pecas,
         qtd_hamper=dados.qtd_hamper,
         peso_kg=dados.peso_kg,
@@ -601,10 +781,10 @@ def atualizar_rouparia(id: int, dados: RoupariaUpdate, db: Session = Depends(get
     reg.data = normalizar_data(dados.data)
     reg.mes_ano = extrair_mes_ano(dados.data)
     reg.horario = dados.horario
-    reg.turno = dados.turno
-    reg.tipo_registro = dados.tipo_registro
-    reg.item_enxoval = dados.item_enxoval
-    reg.setor = dados.setor
+    reg.turno = normalizar_turno(dados.turno)
+    reg.tipo_registro = normalizar_tipo_rouparia(dados.tipo_registro)
+    reg.item_enxoval = normalizar_item_enxoval(dados.item_enxoval)
+    reg.setor = normalizar_setor(dados.setor)
     reg.qtd_pecas = dados.qtd_pecas
     reg.qtd_hamper = dados.qtd_hamper
     reg.peso_kg = dados.peso_kg
@@ -824,35 +1004,65 @@ def obter_relatorio_manutencao(mes_ano: str = Query("Todos"), db: Session = Depe
         q = q.filter(Manutencao.mes_ano == mes_ano)
     registros = q.all()
     
-    # 1. Status / Situação
-    status_contagem = {}
+    # 1. Status / Situação (normalizado sem duplicidades)
+    status_acc = {}
+    status_labels = {}
     for r in registros:
-        st = r.status if r.status else "Pendente"
-        status_contagem[st] = status_contagem.get(st, 0) + 1
+        st = normalizar_status_manutencao(r.status)
+        k = _chave_normalizada(st)
+        status_labels[k] = _escolher_melhor_rotulo(status_labels.get(k, ""), st)
+        status_acc[k] = status_acc.get(k, 0) + 1
+    status_contagem = {
+        status_labels[k]: q
+        for k, q in sorted(status_acc.items(), key=lambda x: x[1], reverse=True)
+    }
         
-    # 2. Categorias
-    categoria_contagem = {}
+    # 2. Categorias (normalizado sem duplicidades de acento/grafia e ordenado)
+    cat_acc = {}
+    cat_labels = {}
     for r in registros:
-        cat = r.categoria if r.categoria else "Outros"
-        categoria_contagem[cat] = categoria_contagem.get(cat, 0) + 1
+        cat = normalizar_categoria_manutencao(r.categoria)
+        k = _chave_normalizada(cat)
+        cat_labels[k] = _escolher_melhor_rotulo(cat_labels.get(k, ""), cat)
+        cat_acc[k] = cat_acc.get(k, 0) + 1
+    categoria_contagem = {
+        cat_labels[k]: q
+        for k, q in sorted(cat_acc.items(), key=lambda x: x[1], reverse=True)
+    }
         
-    # 3. Setor / Local (Ranking ordenado)
-    setor_contagem = {}
+    # 3. Setor / Local (Ranking ordenado sem duplicidades)
+    setor_acc = {}
+    setor_labels = {}
     for r in registros:
-        st = r.setor if r.setor else "Não informado"
-        setor_contagem[st] = setor_contagem.get(st, 0) + 1
-    ranking_setores = sorted(setor_contagem.items(), key=lambda x: x[1], reverse=True)
+        st = normalizar_setor(r.setor)
+        k = _chave_normalizada(st)
+        setor_labels[k] = _escolher_melhor_rotulo(setor_labels.get(k, ""), st)
+        setor_acc[k] = setor_acc.get(k, 0) + 1
+    ranking_setores = sorted(
+        [(setor_labels[k], q) for k, q in setor_acc.items()],
+        key=lambda x: x[1],
+        reverse=True
+    )
     
-    # 4. Matriz Cruzada (Setor x Item) - Como na Imagem 4!
-    matriz_setor_item = {} # {setor: {item: qtd}}
-    itens_unicos = set()
+    # 4. Matriz Cruzada (Setor x Item) sem duplicidades
+    matriz_acc = {} # {setor_key: {item_key: qtd}}
+    item_labels = {}
     for r in registros:
-        st = r.setor if r.setor else "Não informado"
-        it = r.item if r.item else "Diversos"
-        itens_unicos.add(it)
-        if st not in matriz_setor_item:
-            matriz_setor_item[st] = {}
-        matriz_setor_item[st][it] = matriz_setor_item[st].get(it, 0) + 1
+        st = normalizar_setor(r.setor)
+        it = normalizar_item_manutencao(r.item)
+        sk = _chave_normalizada(st)
+        ik = _chave_normalizada(it)
+        setor_labels[sk] = _escolher_melhor_rotulo(setor_labels.get(sk, ""), st)
+        item_labels[ik] = _escolher_melhor_rotulo(item_labels.get(ik, ""), it)
+        if sk not in matriz_acc:
+            matriz_acc[sk] = {}
+        matriz_acc[sk][ik] = matriz_acc[sk].get(ik, 0) + 1
+
+    matriz_setor_item = {
+        setor_labels[sk]: {item_labels[ik]: qtd for ik, qtd in itens_dict.items()}
+        for sk, itens_dict in matriz_acc.items()
+    }
+    itens_unicos = set(item_labels.values())
         
     return {
         "total_geral": len(registros),
@@ -894,55 +1104,77 @@ def obter_relatorio_rouparia_graficos(mes_ano: str = Query("Todos"), db: Session
     total_peso_kg = round(sum(r.peso_kg or 0.0 for r in registros), 2)
     total_hampers = sum(r.qtd_hamper or 0.0 for r in registros)
 
-    # 3. Tipos de Movimentação (contagem de registros e soma de peças/peso)
-    tipos_mov = {}
+    # 3. Tipos de Movimentação (normalizados sem duplicidades)
+    tipos_acc = {}
+    tipos_labels = {}
     for r in registros:
-        tipo = r.tipo_registro.strip() if r.tipo_registro else "Outros"
-        if tipo not in tipos_mov:
-            tipos_mov[tipo] = {"registros": 0, "pecas": 0.0, "peso_kg": 0.0}
-        tipos_mov[tipo]["registros"] += 1
-        tipos_mov[tipo]["pecas"] += (r.qtd_pecas or 0.0)
-        tipos_mov[tipo]["peso_kg"] = round(tipos_mov[tipo]["peso_kg"] + (r.peso_kg or 0.0), 2)
+        tipo = normalizar_tipo_rouparia(r.tipo_registro)
+        k = _chave_normalizada(tipo)
+        tipos_labels[k] = _escolher_melhor_rotulo(tipos_labels.get(k, ""), tipo)
+        if k not in tipos_acc:
+            tipos_acc[k] = {"registros": 0, "pecas": 0.0, "peso_kg": 0.0}
+        tipos_acc[k]["registros"] += 1
+        tipos_acc[k]["pecas"] += (r.qtd_pecas or 0.0)
+        tipos_acc[k]["peso_kg"] = round(tipos_acc[k]["peso_kg"] + (r.peso_kg or 0.0), 2)
 
-    # 4. Ranking de Itens de Enxoval (por total de peças e registros)
-    itens_contagem = {}
+    tipos_mov = {
+        tipos_labels[k]: dados
+        for k, dados in sorted(tipos_acc.items(), key=lambda x: (x[1]["pecas"], x[1]["registros"]), reverse=True)
+    }
+
+    # 4. Ranking de Itens de Enxoval (normalizados sem duplicidades de caixa/acento)
+    itens_acc = {}
+    itens_labels = {}
     for r in registros:
-        item = r.item_enxoval.strip() if r.item_enxoval else "Não informado"
-        if item not in itens_contagem:
-            itens_contagem[item] = {"pecas": 0.0, "registros": 0}
-        itens_contagem[item]["pecas"] += (r.qtd_pecas or 0.0)
-        itens_contagem[item]["registros"] += 1
+        item = normalizar_item_enxoval(r.item_enxoval)
+        k = _chave_normalizada(item)
+        itens_labels[k] = _escolher_melhor_rotulo(itens_labels.get(k, ""), item)
+        if k not in itens_acc:
+            itens_acc[k] = {"pecas": 0.0, "registros": 0}
+        itens_acc[k]["pecas"] += (r.qtd_pecas or 0.0)
+        itens_acc[k]["registros"] += 1
     
     itens_ranking = [
-        {"item": item, "pecas": int(dados["pecas"]) if dados["pecas"].is_integer() else round(dados["pecas"], 1), "registros": dados["registros"]}
-        for item, dados in sorted(itens_contagem.items(), key=lambda x: (x[1]["pecas"], x[1]["registros"]), reverse=True)
+        {"item": itens_labels[k], "pecas": int(dados["pecas"]) if dados["pecas"].is_integer() else round(dados["pecas"], 1), "registros": dados["registros"]}
+        for k, dados in sorted(itens_acc.items(), key=lambda x: (x[1]["pecas"], x[1]["registros"]), reverse=True)
+        if dados["pecas"] > 0
     ]
 
-    # 5. Demanda por Setor (ranking ordenado)
-    setores_contagem = {}
+    # 5. Demanda por Setor (normalizados sem duplicidades)
+    setores_acc = {}
+    setores_labels = {}
     for r in registros:
-        setor = r.setor.strip() if r.setor else "Não informado"
-        if setor not in setores_contagem:
-            setores_contagem[setor] = {"pecas": 0.0, "peso_kg": 0.0, "registros": 0}
-        setores_contagem[setor]["pecas"] += (r.qtd_pecas or 0.0)
-        setores_contagem[setor]["peso_kg"] = round(setores_contagem[setor]["peso_kg"] + (r.peso_kg or 0.0), 2)
-        setores_contagem[setor]["registros"] += 1
+        setor = normalizar_setor(r.setor)
+        k = _chave_normalizada(setor)
+        setores_labels[k] = _escolher_melhor_rotulo(setores_labels.get(k, ""), setor)
+        if k not in setores_acc:
+            setores_acc[k] = {"pecas": 0.0, "peso_kg": 0.0, "registros": 0}
+        setores_acc[k]["pecas"] += (r.qtd_pecas or 0.0)
+        setores_acc[k]["peso_kg"] = round(setores_acc[k]["peso_kg"] + (r.peso_kg or 0.0), 2)
+        setores_acc[k]["registros"] += 1
 
     setores_ranking = [
         {
-            "setor": setor,
+            "setor": setores_labels[k],
             "pecas": int(dados["pecas"]) if dados["pecas"].is_integer() else round(dados["pecas"], 1),
             "peso_kg": dados["peso_kg"],
             "registros": dados["registros"]
         }
-        for setor, dados in sorted(setores_contagem.items(), key=lambda x: (x[1]["pecas"], x[1]["registros"]), reverse=True)
+        for k, dados in sorted(setores_acc.items(), key=lambda x: (x[1]["pecas"], x[1]["registros"]), reverse=True)
     ]
 
-    # 6. Distribuição por Turno
-    turnos_contagem = {}
+    # 6. Distribuição por Turno (normalizados sem duplicidades)
+    turnos_acc = {}
+    turnos_labels = {}
     for r in registros:
-        t = r.turno.strip() if r.turno else "Matutino"
-        turnos_contagem[t] = turnos_contagem.get(t, 0) + 1
+        t = normalizar_turno(r.turno)
+        k = _chave_normalizada(t)
+        turnos_labels[k] = _escolher_melhor_rotulo(turnos_labels.get(k, ""), t)
+        turnos_acc[k] = turnos_acc.get(k, 0) + 1
+    turnos_contagem = {
+        turnos_labels[k]: q
+        for k, q in sorted(turnos_acc.items(), key=lambda x: x[1], reverse=True)
+    }
 
     # 7. Balanço de Peso / Fluxo
     peso_sujo_kg = round(sum(r.peso_kg or 0.0 for r in registros if "sujo" in (r.tipo_registro or "").lower()), 2)
@@ -1054,7 +1286,7 @@ def obter_documentos_rouparia(data: str = Query("01/08/2026"), db: Session = Dep
                 "peso_kg": float(r.peso_kg or 0.0)
             })
 
-    devolucao_inconf_kg = sum(float(r.peso_kg or 0.0) for r in registros_dia if (r.tipo_registro or "").strip().lower() == "devolução inconformidade")
+    devolucao_inconf_kg = sum(float(r.peso_kg or 0.0) for r in registros_dia if "devolu" in (r.tipo_registro or "").strip().lower())
     recolhimento_sujo_kg = sum(float(r.peso_kg or 0.0) for r in registros_dia if (r.tipo_registro or "").strip().lower() == "recolhimento sujo")
     ocorrencias_turno = [r.inconformidade for r in registros_dia if r.inconformidade and r.inconformidade.strip()]
 
